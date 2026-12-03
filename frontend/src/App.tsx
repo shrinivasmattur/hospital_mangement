@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Activity, ArrowRight, CalendarDays, Check, ChevronDown, Clock3, HeartPulse, LayoutDashboard, LogOut, Menu, PhoneCall, Search, ShieldCheck, Stethoscope, UserRound, X } from 'lucide-react'
 import NearbyHospitals from './NearbyHospitals'
 
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000/api'
+const API = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? 'https://hospital-mangement-o53s.onrender.com/api' : 'http://localhost:8000/api')
 type User = { id: number; name: string; email: string; role: string; specialty?: string; age?: number | null; phone?: string | null; address?: string | null; blood_group?: string | null }
 type Doctor = User
 type Appointment = { id: number; doctor: User; patient: User; starts_at: string; status: string; reason?: string }
