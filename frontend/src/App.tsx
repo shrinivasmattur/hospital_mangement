@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, ArrowRight, CalendarDays, Check, ChevronDown, Clock3, HeartPulse, LayoutDashboard, LogOut, Menu, PhoneCall, Search, ShieldCheck, Stethoscope, UserRound, X } from 'lucide-react'
 import NearbyHospitals from './NearbyHospitals'
 
@@ -16,7 +16,10 @@ function App() {
   const [query, setQuery] = useState('')
   const [active, setActive] = useState<'discover' | 'appointments'>('discover')
   const [authOpen, setAuthOpen] = useState(false)
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login')
+  const [authMode, setAuthMode] = useState<'login' | 'register' | 'forgot-password' | 'reset-password'>('login')
+  const [resetToken, setResetToken] = useState('')
+  const googleButtonRef = useRef<HTMLDivElement>(null)
+  const googleClientId = import.meta.env.VITE_GOOGLE_CLIENT_ID || ''
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [registrationRole, setRegistrationRole] = useState<'patient' | 'doctor'>('patient')
   const [selectedDoctor, setSelectedDoctor] = useState<Doctor | null>(null)
@@ -28,6 +31,40 @@ function App() {
   const [rescheduleAppointment, setRescheduleAppointment] = useState<Appointment | null>(null)
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(false)
+
+  useEffect(() => {
+    const tokenFromUrl = new URLSearchParams(window.location.search).get('token')
+    if (tokenFromUrl) {
+      setResetToken(tokenFromUrl)
+      setAuthMode('reset-password')
+      setAuthOpen(true)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!authOpen || authMode !== 'login' || !googleClientId || !googleButtonRef.current) return
+    const googleWindow = window as typeof window & { google?: any }
+    const renderGoogleButton = () => {
+      if (!googleWindow.google || !googleButtonRef.current) return
+      googleButtonRef.current.replaceChildren()
+      googleWindow.google.accounts.id.initialize({
+        client_id: googleClientId,
+        callback: (response: { credential: string }) => void signInWithGoogle(response.credential),
+      })
+      googleWindow.google.accounts.id.renderButton(googleButtonRef.current, { theme: 'outline', size: 'large', text: 'continue_with', shape: 'rectangular', width: Math.min(360, window.innerWidth - 72) })
+    }
+    const script = document.querySelector<HTMLScriptElement>('script[data-google-identity]') || document.createElement('script')
+    if (!script.src) {
+      script.src = 'https://accounts.google.com/gsi/client'
+      script.async = true
+      script.defer = true
+      script.dataset.googleIdentity = 'true'
+    }
+    script.addEventListener('load', renderGoogleButton)
+    if (!document.head.contains(script)) document.head.appendChild(script)
+    renderGoogleButton()
+    return () => script.removeEventListener('load', renderGoogleButton)
+  }, [authOpen, authMode, googleClientId])
 
   async function request(path: string, init: RequestInit = {}) {
     const response = await fetch(`${API}${path}`, { ...init, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...init.headers } })
@@ -61,6 +98,66 @@ function App() {
     void loadAppointments()
   }, [token])
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(''), 4200); return () => window.clearTimeout(timer) }, [notice])
+
+  async function signInWithGoogle(credential: string) {
+    setLoading(true)
+    try {
+      const response = await fetch(`${API}/auth/google`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ credential }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Google sign-in failed')
+      localStorage.setItem('carepoint-token', data.access_token)
+      setToken(data.access_token)
+      setUser(data.user)
+      setAuthOpen(false)
+      if (data.user.role === 'patient' && (data.user.age == null || !data.user.phone || !data.user.address || !data.user.blood_group)) setProfileOpen(true)
+      setNotice(`Welcome${data.user.name ? `, ${data.user.name.split(' ')[0]}` : ''}!`)
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Google sign-in failed.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function requestPasswordReset(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setLoading(true)
+    const form = new FormData(event.currentTarget)
+    try {
+      const response = await fetch(`${API}/auth/forgot-password`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: form.get('email') }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not request a password reset.')
+      setAuthOpen(false)
+      setNotice(data.message)
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not request a password reset.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function saveNewPassword(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const password = String(form.get('password'))
+    if (password !== String(form.get('confirm_password'))) {
+      setNotice('The passwords do not match.')
+      return
+    }
+    setLoading(true)
+    try {
+      const response = await fetch(`${API}/auth/reset-password`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: resetToken, password }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not reset the password.')
+      window.history.replaceState({}, '', window.location.pathname)
+      setResetToken('')
+      setAuthMode('login')
+      setNotice(data.message)
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not reset the password.')
+    } finally {
+      setLoading(false)
+    }
+  }
 
   async function authenticate(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault(); setLoading(true)
@@ -148,7 +245,13 @@ function App() {
 
     {rescheduleAppointment && <div className="overlay" onClick={() => setRescheduleAppointment(null)}><section className="booking-modal" onClick={event => event.stopPropagation()}><div className="panel-header"><div><div className="eyebrow">CHANGE YOUR APPOINTMENT</div><h2>With {rescheduleAppointment.doctor.name}</h2><p className="modal-subtitle">{rescheduleAppointment.doctor.specialty || 'General Medicine'}</p></div><button className="icon-button" onClick={() => setRescheduleAppointment(null)}><X size={19}/></button></div><form className="booking-form" onSubmit={event => void reschedule(rescheduleAppointment.id, rescheduleAppointment.doctor.id, event)}><label>Choose a new date and time<input type="datetime-local" name="starts_at" required min={new Date(Date.now() + 3600000).toISOString().slice(0,16)}/></label><label>What would you like help with? <span className="optional">Optional</span><textarea name="reason" maxLength={500} defaultValue={rescheduleAppointment.reason || ''} rows={3}/></label><button className="primary-button full-button">Save new time <ArrowRight size={16}/></button></form></section></div>}
 
-    {profileOpen && user?.role === "patient" && <div className="overlay" onClick={() => setProfileOpen(false)}><section className="auth-modal profile-modal" onClick={event => event.stopPropagation()}><button className="icon-button auth-close" onClick={() => setProfileOpen(false)}><X size={19}/></button><div className="auth-logo"><span className="brand-mark"><UserRound size={21}/></span></div><div className="eyebrow">PATIENT PROFILE</div><h2>Your details</h2><p className="auth-description">Add your age, phone number, address, and blood group for appointment requests.</p><form className="auth-form" onSubmit={savePatientProfile}><label>Age<input name="age" type="number" min="0" max="120" required defaultValue={user.age ?? ""}/></label><label>Phone number<input name="phone" type="tel" minLength={7} maxLength={32} required defaultValue={user.phone ?? ""} autoComplete="tel"/></label><label>Address<textarea name="address" minLength={5} maxLength={500} required defaultValue={user.address ?? ""} autoComplete="street-address" rows={2}/></label><label>Blood group<select name="blood_group" required defaultValue={user.blood_group ?? ""}><option value="" disabled>Select blood group</option><option>A+</option><option>A-</option><option>B+</option><option>B-</option><option>AB+</option><option>AB-</option><option>O+</option><option>O-</option></select></label><button className="primary-button full-button">Save details <ArrowRight size={16}/></button></form></section></div>}    {authOpen && <div className="overlay" onClick={() => setAuthOpen(false)}><section className="auth-modal" onClick={event => event.stopPropagation()}><button className="icon-button auth-close" onClick={() => setAuthOpen(false)}><X size={19}/></button><div className="auth-logo"><span className="brand-mark"><HeartPulse size={22}/></span></div><div className="eyebrow">WELCOME TO CAREPOINT</div><h2>{authMode === 'login' ? 'Good to see you.' : 'Let’s get you started.'}</h2><p className="auth-description">{authMode === 'login' ? 'Sign in to manage your care and appointments.' : 'Create an account to book care or register as a doctor.'}</p><form className="auth-form" onSubmit={authenticate}>{authMode === 'register' && <><label>Your name<input name="name" placeholder="e.g. Alex Morgan" minLength={2} required autoComplete="name"/></label><label>Account type<select value={registrationRole} onChange={event => setRegistrationRole(event.target.value as 'patient' | 'doctor')}><option value="patient">Patient</option><option value="doctor">Doctor</option></select></label>{registrationRole === 'patient' && <><label>Age<input name="age" type="number" min="0" max="120" placeholder="Your age" required autoComplete="off"/></label><label>Phone number<input name="phone" type="tel" minLength={7} maxLength={32} placeholder="e.g. +1 555 010 1234" required autoComplete="tel"/></label><label>Address<textarea name="address" minLength={5} maxLength={500} placeholder="Street address, city, postal code" rows={2} required autoComplete="street-address"/></label><label>Blood group<select name="blood_group" required defaultValue=""><option value="" disabled>Select blood group</option><option>A+</option><option>A-</option><option>B+</option><option>B-</option><option>AB+</option><option>AB-</option><option>O+</option><option>O-</option></select></label></>}{registrationRole === 'doctor' && <label>Medical specialty<input name="specialty" placeholder="e.g. Cardiology" minLength={2} required/></label>}</>}<label>Email address<input type="email" name="email" placeholder="you@example.com" required autoComplete="email"/></label><label>Password<input type="password" name="password" placeholder="At least 8 characters" minLength={8} required autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}/></label><button className="primary-button full-button" disabled={loading}>{loading ? 'Please wait…' : authMode === 'login' ? 'Sign in' : 'Create account'} <ArrowRight size={16}/></button></form><p className="auth-toggle">{authMode === 'login' ? 'New to CarePoint?' : 'Already have an account?'} <button onClick={() => setAuthMode(authMode === 'login' ? 'register' : 'login')}>{authMode === 'login' ? 'Create an account' : 'Sign in'}</button></p><p className="auth-secure"><ShieldCheck size={14}/> Your health information stays private.</p></section></div>}
+    {profileOpen && user?.role === "patient" && <div className="overlay" onClick={() => setProfileOpen(false)}><section className="auth-modal profile-modal" onClick={event => event.stopPropagation()}><button className="icon-button auth-close" onClick={() => setProfileOpen(false)}><X size={19}/></button><div className="auth-logo"><span className="brand-mark"><UserRound size={21}/></span></div><div className="eyebrow">PATIENT PROFILE</div><h2>Your details</h2><p className="auth-description">Add your age, phone number, address, and blood group for appointment requests.</p><form className="auth-form" onSubmit={savePatientProfile}><label>Age<input name="age" type="number" min="0" max="120" required defaultValue={user.age ?? ""}/></label><label>Phone number<input name="phone" type="tel" minLength={7} maxLength={32} required defaultValue={user.phone ?? ""} autoComplete="tel"/></label><label>Address<textarea name="address" minLength={5} maxLength={500} required defaultValue={user.address ?? ""} autoComplete="street-address" rows={2}/></label><label>Blood group<select name="blood_group" required defaultValue={user.blood_group ?? ""}><option value="" disabled>Select blood group</option><option>A+</option><option>A-</option><option>B+</option><option>B-</option><option>AB+</option><option>AB-</option><option>O+</option><option>O-</option></select></label><button className="primary-button full-button">Save details <ArrowRight size={16}/></button></form></section></div>}    {authOpen && <div className="overlay" onClick={() => setAuthOpen(false)}><section className="auth-modal" onClick={event => event.stopPropagation()}><button className="icon-button auth-close" onClick={() => setAuthOpen(false)}><X size={19}/></button><div className="auth-logo"><span className="brand-mark"><HeartPulse size={22}/></span></div><div className="eyebrow">WELCOME TO CAREPOINT</div><h2>{authMode === 'login' ? 'Good to see you.' : authMode === 'register' ? 'Let’s get you started.' : authMode === 'forgot-password' ? 'Reset your password.' : 'Choose a new password.'}</h2><p className="auth-description">{authMode === 'login' ? 'Sign in to manage your care and appointments.' : authMode === 'register' ? 'Create an account to book care or register as a doctor.' : authMode === 'forgot-password' ? 'Enter your email and we’ll send you a password reset link.' : 'Choose a new password for your CarePoint account.'}</p>
+      {authMode === 'login' && <><div className="google-signin-wrap">{googleClientId ? <div ref={googleButtonRef} className="google-signin-button"/> : <button type="button" className="google-signin-button google-unconfigured" onClick={() => setNotice('Google sign-in is not configured yet. Add VITE_GOOGLE_CLIENT_ID in Cloudflare and GOOGLE_CLIENT_ID in the backend.')}>Continue with Google</button>}</div><div className="auth-divider"><span>or continue with email</span></div></>}
+      {authMode === 'forgot-password' ? <form className="auth-form" onSubmit={requestPasswordReset}><label>Email address<input type="email" name="email" placeholder="you@example.com" required autoComplete="email"/></label><button className="primary-button full-button" disabled={loading}>{loading ? 'Please wait…' : 'Send reset link'} <ArrowRight size={16}/></button></form> : authMode === 'reset-password' ? <form className="auth-form" onSubmit={saveNewPassword}><label>New password<input type="password" name="password" minLength={8} maxLength={128} required autoComplete="new-password"/></label><label>Confirm new password<input type="password" name="confirm_password" minLength={8} maxLength={128} required autoComplete="new-password"/></label><button className="primary-button full-button" disabled={loading}>{loading ? 'Please wait…' : 'Save new password'} <ArrowRight size={16}/></button></form> : <form className="auth-form" onSubmit={authenticate}>{authMode === 'register' && <><label>Your name<input name="name" placeholder="e.g. Alex Morgan" minLength={2} required autoComplete="name"/></label><label>Account type<select value={registrationRole} onChange={event => setRegistrationRole(event.target.value as 'patient' | 'doctor')}><option value="patient">Patient</option><option value="doctor">Doctor</option></select></label>{registrationRole === 'patient' && <><label>Age<input name="age" type="number" min="0" max="120" placeholder="Your age" required autoComplete="off"/></label><label>Phone number<input name="phone" type="tel" minLength={7} maxLength={32} placeholder="e.g. +1 555 010 1234" required autoComplete="tel"/></label><label>Address<textarea name="address" minLength={5} maxLength={500} placeholder="Street address, city, postal code" rows={2} required autoComplete="street-address"/></label><label>Blood group<select name="blood_group" required defaultValue=""><option value="" disabled>Select blood group</option><option>A+</option><option>A-</option><option>B+</option><option>B-</option><option>AB+</option><option>AB-</option><option>O+</option><option>O-</option></select></label></>}{registrationRole === 'doctor' && <label>Medical specialty<input name="specialty" placeholder="e.g. Cardiology" minLength={2} required/></label>}</>}<label>Email address<input type="email" name="email" placeholder="you@example.com" required autoComplete="email"/></label><label>Password<input type="password" name="password" placeholder="At least 8 characters" minLength={8} required autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}/></label><button className="primary-button full-button" disabled={loading}>{loading ? 'Please wait…' : authMode === 'login' ? 'Sign in' : 'Create account'} <ArrowRight size={16}/></button></form>}
+      {authMode === 'login' && <button className="forgot-password-link" onClick={() => setAuthMode('forgot-password')}>Forgot password?</button>}
+      {(authMode === 'login' || authMode === 'register') && <p className="auth-toggle">{authMode === 'login' ? 'New to CarePoint?' : 'Already have an account?'} <button onClick={() => setAuthMode(authMode === 'login' ? 'register' : 'login')}>{authMode === 'login' ? 'Create an account' : 'Sign in'}</button></p>}
+      {(authMode === 'forgot-password' || authMode === 'reset-password') && <p className="auth-toggle"><button onClick={() => setAuthMode('login')}>Back to sign in</button></p>}
+      <p className="auth-secure"><ShieldCheck size={14}/> Your health information stays private.</p></section></div>}
 
     {notice && <div className="toast" role="status"><span><Check size={16}/></span>{notice}<button onClick={() => setNotice('')}><X size={15}/></button></div>}
   </div>

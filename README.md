@@ -38,3 +38,4 @@ To show the embedded nearby hospitals and clinics map with traffic-aware drive e
 - Doctor schedule management and role-scoped appointment views.
 - Admin endpoints for doctor creation, user listing, and account deactivation.
 - JWT authentication, password hashing, API validation, and duplicate-slot checks.
+- Google sign-in with server-side token verification and emailed, expiring password-reset links (requires Google OAuth and SMTP configuration; see `backend/README.md`).

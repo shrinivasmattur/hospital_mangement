@@ -4,12 +4,18 @@ import os
 import hashlib
 import hmac
 import secrets
+import smtplib
+import ssl
+from email.message import EmailMessage
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
@@ -20,6 +26,14 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sess
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./hospital.db")
 SECRET_KEY = os.getenv("SECRET_KEY", "development-only-change-me")
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+SMTP_HOST = os.getenv("SMTP_HOST", "")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USERNAME = os.getenv("SMTP_USERNAME", "")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
+SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USERNAME)
+SMTP_USE_TLS = os.getenv("SMTP_USE_TLS", "true").lower() == "true"
 ALGORITHM = "HS256"
 ACCESS_TOKEN_MINUTES = 60 * 12
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
@@ -68,10 +82,12 @@ class AppointmentStatus(str, Enum):
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (Index("uq_users_google_sub", "google_sub", unique=True),)
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120))
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
+    google_sub: Mapped[str | None] = mapped_column(String(255), nullable=True)
     role: Mapped[str] = mapped_column(String(20), default=Role.patient.value)
     specialty: Mapped[str | None] = mapped_column(String(120), nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -80,6 +96,15 @@ class User(Base):
     phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
     address: Mapped[str | None] = mapped_column(String(500), nullable=True)
     blood_group: Mapped[str | None] = mapped_column(String(3), nullable=True)
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 class Availability(Base):
@@ -117,10 +142,13 @@ with engine.begin() as connection:
         connection.execute(text("ALTER TABLE users ADD COLUMN address VARCHAR(500)"))
     if "blood_group" not in user_columns:
         connection.execute(text("ALTER TABLE users ADD COLUMN blood_group VARCHAR(3)"))
+    if "google_sub" not in user_columns:
+        connection.execute(text("ALTER TABLE users ADD COLUMN google_sub VARCHAR(255)"))
     appointment_indexes = {index["name"] for index in inspect(connection).get_indexes("appointments")}
     if "uq_booked_doctor_slot" in appointment_indexes:
         connection.execute(text("DROP INDEX uq_booked_doctor_slot"))
     connection.execute(text("UPDATE appointments SET status = 'accepted' WHERE status = 'booked'"))
+Index("uq_users_google_sub", User.google_sub, unique=True).create(engine, checkfirst=True)
 Index("uq_booked_doctor_slot", Appointment.doctor_id, Appointment.starts_at, unique=True, sqlite_where=text("status NOT IN ('cancelled','rejected')"), postgresql_where=text("status NOT IN ('cancelled','rejected')")).create(engine, checkfirst=True)
 
 
@@ -145,6 +173,19 @@ class RegisterCreate(UserCreate):
     phone: str | None = Field(default=None, min_length=7, max_length=32)
     address: str | None = Field(default=None, min_length=5, max_length=500)
     blood_group: BloodGroup | None = None
+
+
+class GoogleSignInCreate(BaseModel):
+    credential: str = Field(min_length=20, max_length=10000)
+
+
+class ForgotPasswordCreate(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordCreate(BaseModel):
+    token: str = Field(min_length=32, max_length=200)
+    password: str = Field(min_length=8, max_length=128)
 
 
 class PatientProfileUpdate(BaseModel):
@@ -262,6 +303,117 @@ def login(form: Annotated[OAuth2PasswordRequestForm, Depends()], db: Db):
     if not user or not verify_password(form.password, user.password_hash) or not user.active:
         raise HTTPException(status_code=401, detail="Email or password is incorrect", headers={"WWW-Authenticate": "Bearer"})
     return {"access_token": make_token(user), "user": user}
+
+
+@app.post("/api/auth/google", response_model=TokenOut)
+def google_sign_in(payload: GoogleSignInCreate, db: Db):
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(status_code=503, detail="Google sign-in is not configured")
+    try:
+        claims = google_id_token.verify_oauth2_token(payload.credential, google_requests.Request(), GOOGLE_CLIENT_ID)
+    except (ValueError, GoogleAuthError):
+        raise HTTPException(status_code=401, detail="Google sign-in could not be verified")
+    email = str(claims.get("email", "")).lower()
+    subject = claims.get("sub")
+    name = str(claims.get("name", "")).strip()
+    if not email or not subject or claims.get("email_verified") is not True or not name:
+        raise HTTPException(status_code=401, detail="Google did not provide a verified account")
+
+    user = db.scalar(select(User).where(User.email == email))
+    if user:
+        if user.role == Role.admin.value:
+            raise HTTPException(status_code=403, detail="Administrator accounts must use password sign-in")
+        if user.google_sub and user.google_sub != subject:
+            raise HTTPException(status_code=409, detail="This email is linked to a different Google account")
+        if not user.google_sub:
+            user.google_sub = subject
+    else:
+        user = User(name=name[:120], email=email, password_hash=hash_password(secrets.token_urlsafe(48)), role=Role.patient.value, google_sub=subject, verified=True)
+        db.add(user)
+
+    if not user.active:
+        raise HTTPException(status_code=403, detail="This account is inactive")
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This Google account is already linked")
+    db.refresh(user)
+    return {"access_token": make_token(user), "user": user}
+
+
+def send_password_reset_email(email: str, token: str):
+    if not SMTP_HOST or not SMTP_FROM:
+        raise HTTPException(status_code=503, detail="Password reset email is not configured yet")
+    reset_url = f"{FRONTEND_URL}/?token={token}"
+    message = EmailMessage()
+    message["Subject"] = "Reset your CarePoint password"
+    message["From"] = SMTP_FROM
+    message["To"] = email
+    message.set_content(f"Use this link to choose a new CarePoint password. It expires in 30 minutes.\n\n{reset_url}\n\nIf you did not request a reset, you can ignore this email.")
+    context = ssl.create_default_context()
+    if SMTP_PORT == 465:
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context, timeout=15) as server:
+            if SMTP_USERNAME:
+                server.login(SMTP_USERNAME, SMTP_PASSWORD)
+            server.send_message(message)
+    else:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as server:
+            if SMTP_USE_TLS:
+                server.starttls(context=context)
+            if SMTP_USERNAME:
+                server.login(SMTP_USERNAME, SMTP_PASSWORD)
+            server.send_message(message)
+
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(payload: ForgotPasswordCreate, db: Db):
+    email = payload.email.lower()
+    user = db.scalar(select(User).where(User.email == email, User.active.is_(True)))
+    if not user:
+        return {"message": "If an active account uses that email, a reset link will be sent."}
+    if not SMTP_HOST or not SMTP_FROM:
+        raise HTTPException(status_code=503, detail="Password reset email is not configured yet")
+
+    now = datetime.now(timezone.utc)
+    recent = db.scalar(select(PasswordResetToken).where(PasswordResetToken.user_id == user.id).order_by(PasswordResetToken.created_at.desc()))
+    if recent:
+        last_created = recent.created_at.replace(tzinfo=timezone.utc) if recent.created_at.tzinfo is None else recent.created_at.astimezone(timezone.utc)
+        if now - last_created < timedelta(minutes=1):
+            return {"message": "If an active account uses that email, a reset link will be sent."}
+
+    raw_token = secrets.token_urlsafe(40)
+    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+    db.query(PasswordResetToken).filter(PasswordResetToken.user_id == user.id).delete()
+    db.add(PasswordResetToken(user_id=user.id, token_hash=token_hash, expires_at=now + timedelta(minutes=30)))
+    db.commit()
+    try:
+        send_password_reset_email(email, raw_token)
+    except (OSError, smtplib.SMTPException):
+        db.query(PasswordResetToken).filter(PasswordResetToken.user_id == user.id).delete()
+        db.commit()
+        raise HTTPException(status_code=502, detail="Could not send the reset email. Please try again later.")
+    return {"message": "If an active account uses that email, a reset link will be sent."}
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(payload: ResetPasswordCreate, db: Db):
+    token_hash = hashlib.sha256(payload.token.encode()).hexdigest()
+    reset = db.scalar(select(PasswordResetToken).where(PasswordResetToken.token_hash == token_hash))
+    if not reset:
+        raise HTTPException(status_code=400, detail="This password reset link is invalid or expired")
+    expiry = reset.expires_at.replace(tzinfo=timezone.utc) if reset.expires_at.tzinfo is None else reset.expires_at.astimezone(timezone.utc)
+    if expiry <= datetime.now(timezone.utc):
+        db.delete(reset)
+        db.commit()
+        raise HTTPException(status_code=400, detail="This password reset link is invalid or expired")
+    user = db.get(User, reset.user_id)
+    if not user or not user.active:
+        raise HTTPException(status_code=400, detail="This password reset link is invalid or expired")
+    user.password_hash = hash_password(payload.password)
+    db.query(PasswordResetToken).filter(PasswordResetToken.user_id == user.id).delete()
+    db.commit()
+    return {"message": "Password updated. You can now sign in with your new password."}
 
 
 @app.get("/api/auth/me", response_model=UserOut)
